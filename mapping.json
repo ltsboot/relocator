@@ -1,0 +1,8 @@
+{
+  "_comment": "Derived from ADR-002 / ADR-000: public groupId (key) -> original groupId (value). artifactIds never change.",
+  "groups": {
+    "io.github.ltsboot.framework": "org.springframework",
+    "io.github.ltsboot.boot": "org.springframework.boot",
+    "io.github.ltsboot.security": "org.springframework.security"
+  }
+}
