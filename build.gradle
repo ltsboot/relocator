@@ -1,0 +1,49 @@
+// Copyright 2026 the ltsboot contributors.
+// SPDX-License-Identifier: Apache-2.0
+plugins {
+	id 'java-gradle-plugin'
+	id 'maven-publish'
+}
+
+group = 'io.github.ltsboot.gradle'
+version = '0.1.0-SNAPSHOT'
+
+repositories {
+	mavenCentral()
+}
+
+// Bytecode for Java 8 so that it loads on any Gradle 6.8+ runtime (Boot 2.7 apps run on JDK 8..17).
+tasks.withType(JavaCompile).configureEach {
+	if (JavaVersion.current().isJava9Compatible()) {
+		options.release = 8
+	}
+	else {
+		sourceCompatibility = '1.8'
+		targetCompatibility = '1.8'
+	}
+}
+
+gradlePlugin {
+	plugins {
+		substitution {
+			id = 'io.github.ltsboot.substitution'
+			implementationClass = 'io.github.ltsboot.gradle.LtsbootSubstitutionPlugin'
+			displayName = 'ltsboot dependency substitution'
+			description = 'Replaces org.springframework[.boot|.security] modules by their ltsboot (io.github.ltsboot.*) counterparts.'
+		}
+	}
+}
+
+dependencies {
+	testImplementation platform('org.junit:junit-bom:5.10.2')
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+	testImplementation 'org.assertj:assertj-core:3.25.3'
+}
+
+test {
+	useJUnitPlatform()
+	// comma separated Gradle versions the TestKit builds run on ("current" = the Gradle running this build)
+	systemProperty 'ltsboot.test.gradleVersions', System.getProperty('ltsboot.test.gradleVersions', 'current')
+	testLogging { events 'passed', 'failed', 'skipped'; exceptionFormat = 'full' }
+}
