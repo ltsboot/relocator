@@ -71,23 +71,39 @@ The plugin marker `org.springframework.boot:org.springframework.boot.gradle.plug
 
 ## `io.spring.dependency-management` and the Boot BOM
 
-Builds using `io.spring.dependency-management` (applied by the Boot plugin) import `spring-boot-dependencies`, which manages
-`org.springframework:*` versions (Framework BOM). Notes (documented from the plugin's behaviour; **not covered by the
-automated tests here**):
+The standard Boot 2.7 setup (`id("org.springframework.boot")` + `id("io.spring.dependency-management")`, dependencies and
+`mavenBom("org.springframework.boot:spring-boot-dependencies:<v>")` with the **original** coordinates) works unchanged with this
+plugin (apart from the `useModule` for the Boot Gradle plugin above).
 
-* The substitution rewrites the coordinates at resolution time, with the explicit configured version, so managed versions
-  for the original coordinates are simply not used for the three fork groups. Check with `gradle dependencies` that no
-  `org.springframework:` node without `->` remains.
-* To keep the dependency-management plugin from re-applying its own version for other modules, also import the fork BOM
-  (`io.github.ltsboot.framework:spring-framework-bom:5.3.39.1`, `io.github.ltsboot.boot:spring-boot-dependencies:2.7.18.1`)
-  with `dependencyManagement { imports { mavenBom '...' } }` instead of the original one, and/or set
-  `ext['spring-framework.version'] = '5.3.39.1'` (the property the Boot BOM uses for its Framework import).
-* Gradle's native BOM support (`implementation platform('io.github.ltsboot.boot:spring-boot-dependencies:2.7.18.1')`) needs
-  no special handling.
+Why it needs special handling: `io.spring.dependency-management` (and the Boot plugin's implicit
+`org.springframework.boot:spring-boot-dependencies:<plugin version>` import) resolve BOM POMs in *detached* configurations, which
+`Configuration.all {}` never reaches (there is no public hook for them), and the plugin matches the resolved POM back to its import by
+`group:artifact`, so any resolution-time redirect (`eachDependency`, dependency substitution, module replacement, a
+`DependencyResolutionListener`) makes it fail with a `NullPointerException`. Evaluated and rejected for that reason; the plugin instead
+rewrites the dependency-management plugin's list of imported BOMs before it resolves anything
+(`DependencyManagementBomRewriter`): `org.springframework[.boot|.security]:<bom>:<v>` becomes
+`io.github.ltsboot.<line>:<bom>:<configured version>`, in `afterEvaluate` of every project that applies the plugin and as a safety net
+before each configuration is resolved. Third-party versions then come from the ltsboot Boot BOM (same as Maven), and the
+substitution rules above supply the versions of the three fork groups.
+
+Constraints:
+
+* The BOM list is dependency-management plugin **internals** (`DependencyManagementContainer` / `DependencyManagement.importedBoms`),
+  accessed by reflection; tested with 1.0.15.RELEASE on Gradle 6.8.3, 7.6.3 and 8.5 and checked against the 1.1.4 sources. If the
+  structure is not found the plugin logs a warning and changes nothing; then import the fork BOM explicitly
+  (`mavenBom("io.github.ltsboot.boot:spring-boot-dependencies:2.7.18.1")`) and, because the Boot plugin's own import stays on the
+  original coordinates, prefer the native workaround below.
+* Only BOM imports made through `dependencyManagement { imports { mavenBom ... } }` / the Boot plugin are redirected; other detached
+  configurations created by third-party plugins with `org.springframework*` coordinates are not.
+* The ltsboot BOM must be resolvable and consistent: the Boot BOM of the fork has to point at the fork's own Security/Framework BOMs
+  (T-REL-1 tracks `spring-security.version`).
+* Workaround without dependency-management (always works, no reflection): drop `io.spring.dependency-management` and use
+  `implementation(platform("io.github.ltsboot.boot:spring-boot-dependencies:2.7.18.1"))`.
 
 ## Limitations
 
-* Gradle 6.8+; JDK 8+ (bytecode level 8). Gradle 6.8.3 (JDK 8), 7.6.3 and 8.5 are exercised by the tests.
+* Gradle 6.8+; JDK 8+ (bytecode level 8). Gradle 6.8.3 (JDK 8), 7.6.3 and 8.5 are exercised by the tests (the
+  dependency-management test downloads `io.spring.dependency-management` from the Gradle plugin portal).
 * Substitution is a resolution rule, not a rewrite of published metadata: consumers of *your* published artifacts still see
   whatever coordinates your own POM/module declares.
 * Version alignment between lines (e.g. Boot 2.7.18.1 needs Framework 5.3.39.x) is the user's responsibility; set all lines.

@@ -187,4 +187,66 @@ class SubstitutionPluginFunctionalTests {
 				.doesNotContain("RESOLVED org.springframework:");
 	}
 
+	private void bom(Path repo, String group, String artifact, String version, String managedGroup,
+			String managedVersion) throws IOException {
+		Path dir = repo.resolve(group.replace('.', '/')).resolve(artifact).resolve(version);
+		Files.createDirectories(dir);
+		StringBuilder managed = new StringBuilder();
+		for (String name : new String[] { "spring-jcl", "spring-core", "spring-context" }) {
+			managed.append(dep(managedGroup, name, managedVersion));
+		}
+		managed.append(dep("org.example", "thirdparty", "1.0"));
+		String pom = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>"
+				+ "<groupId>" + group + "</groupId><artifactId>" + artifact + "</artifactId><version>" + version
+				+ "</version><packaging>pom</packaging><dependencyManagement><dependencies>" + managed
+				+ "</dependencies></dependencyManagement></project>";
+		Files.write(dir.resolve(artifact + "-" + version + ".pom"), pom.getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static final String DEPENDENCY_MANAGEMENT_PLUGIN = "plugins { id 'java'\n"
+			+ "  id 'io.spring.dependency-management' version '1.0.15.RELEASE' }\n";
+
+	/**
+	 * The original BOM is NOT in any repository: the only way this build resolves is that the plugin rewrites the
+	 * BOM import made by io.spring.dependency-management in its detached configuration. Needs the Gradle plugin portal.
+	 */
+	@ParameterizedTest
+	@MethodSource("gradleVersions")
+	void dependencyManagementBomImportIsRedirectedToTheLtsBom(String gradleVersion) throws IOException {
+		fixtures();
+		bom(this.tmp.resolve("lts-repo"), "io.github.ltsboot.boot", "spring-boot-dependencies", "2.7.18.1",
+				"io.github.ltsboot.framework", "5.3.39.1");
+		String build = DEPENDENCY_MANAGEMENT_PLUGIN + repos()
+				+ "dependencyManagement { imports { mavenBom 'org.springframework.boot:spring-boot-dependencies:2.7.18' } }\n"
+				+ "dependencies {\n  implementation 'org.springframework:spring-context'\n"
+				+ "  implementation 'org.example:thirdparty'\n}\n" + REPORT;
+		BuildResult result = run(gradleVersion,
+				settings("ltsboot { frameworkVersion = '5.3.39.1'; bootVersion = '2.7.18.1' }\n"), build, "report");
+		String out = result.getOutput();
+		assertThat(out).contains("RESOLVED io.github.ltsboot.framework:spring-context:5.3.39.1",
+				"RESOLVED io.github.ltsboot.framework:spring-core:5.3.39.1",
+				"RESOLVED io.github.ltsboot.framework:spring-jcl:5.3.39.1", "RESOLVED org.example:thirdparty:1.0", "CLASSES 4");
+		assertThat(out).doesNotContain("RESOLVED org.springframework").doesNotContain("DUPLICATE");
+	}
+
+	/** Control: without a configured ltsboot version the BOM import is left alone (and the absent original fails). */
+	@ParameterizedTest
+	@MethodSource("gradleVersions")
+	void dependencyManagementWithoutLtsbootStillFailsOnTheMissingBom(String gradleVersion) throws IOException {
+		fixtures();
+		String build = DEPENDENCY_MANAGEMENT_PLUGIN + repos()
+				+ "dependencyManagement { imports { mavenBom 'org.springframework.boot:spring-boot-dependencies:2.7.18' } }\n"
+				+ "dependencies {\n  implementation 'org.springframework:spring-context'\n}\n" + REPORT;
+		// control: without a configured version the BOM is not rewritten, so the (absent) original BOM is requested
+		Files.write(this.tmp.resolve("settings.gradle"), settings("").getBytes(StandardCharsets.UTF_8));
+		Files.write(this.tmp.resolve("build.gradle"), build.getBytes(StandardCharsets.UTF_8));
+		GradleRunner runner = GradleRunner.create().withProjectDir(this.tmp.toFile()).withPluginClasspath()
+				.withArguments("report");
+		if (!"current".equals(gradleVersion)) {
+			runner.withGradleVersion(gradleVersion);
+		}
+		BuildResult result = runner.buildAndFail();
+		assertThat(result.getOutput()).contains("spring-boot-dependencies:2.7.18");
+	}
+
 }

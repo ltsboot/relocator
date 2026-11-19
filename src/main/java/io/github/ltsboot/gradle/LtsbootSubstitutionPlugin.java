@@ -37,12 +37,22 @@ public class LtsbootSubstitutionPlugin implements Plugin<Settings> {
 			project.getConfigurations().all(substitute);
 			// the buildscript classpath of the project (e.g. the Spring Boot Gradle plugin's own dependencies)
 			project.getBuildscript().getConfigurations().all(substitute);
+			// io.spring.dependency-management resolves its BOM imports in detached configurations that the rules above
+			// cannot reach: redirect the imports themselves (see DependencyManagementBomRewriter)
+			project.getPluginManager().withPlugin("io.spring.dependency-management", (applied) -> {
+				project.afterEvaluate((evaluated) -> DependencyManagementBomRewriter.rewrite(project, extension));
+				if (project.getState().getExecuted()) {
+					DependencyManagementBomRewriter.rewrite(project, extension);
+				}
+			});
+			// safety net for builds that resolve during configuration, before afterEvaluate
+			project.getConfigurations().all((configuration) -> configuration.getIncoming()
+					.beforeResolve((incoming) -> DependencyManagementBomRewriter.rewrite(project, extension)));
 		});
 	}
 
-	static void substitute(LtsbootExtension extension, DependencyResolveDetails details) {
-		ModuleVersionSelector requested = details.getRequested();
-		String group = requested.getGroup();
+	/** The ltsboot group and configured version replacing {@code group}, or null when it is not substituted. */
+	static Target target(LtsbootExtension extension, String group) {
 		String targetGroup;
 		String version;
 		if ("org.springframework".equals(group)) {
@@ -58,13 +68,35 @@ public class LtsbootSubstitutionPlugin implements Plugin<Settings> {
 			version = extension.getSecurityVersion();
 		}
 		else {
-			return;
+			return null;
 		}
 		if (version == null || version.trim().isEmpty()) {
+			return null;
+		}
+		return new Target(targetGroup, version.trim());
+	}
+
+	static final class Target {
+
+		final String group;
+
+		final String version;
+
+		Target(String group, String version) {
+			this.group = group;
+			this.version = version;
+		}
+
+	}
+
+	static void substitute(LtsbootExtension extension, DependencyResolveDetails details) {
+		ModuleVersionSelector requested = details.getRequested();
+		Target target = target(extension, requested.getGroup());
+		if (target == null) {
 			return;
 		}
-		details.useTarget(targetGroup + ":" + requested.getName() + ":" + version.trim());
-		details.because("ltsboot: " + group + " -> " + targetGroup);
+		details.useTarget(target.group + ":" + requested.getName() + ":" + target.version);
+		details.because("ltsboot: " + requested.getGroup() + " -> " + target.group);
 	}
 
 }
