@@ -4,6 +4,13 @@
 -->
 # lts-relocator
 
+This repository holds the two consumption tools of ltsboot:
+- **`lts_relocator.py`** (this page): republish to an internal Nexus/Artifactory under the original coordinates.
+- **[`gradle-plugin/`](gradle-plugin/README.md)**: Gradle settings plugin `io.github.ltsboot.substitution` that substitutes
+  `org.springframework*` with `io.github.ltsboot.*` when consuming straight from Maven Central.
+
+ltsboot is an independent project, not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.
+
 Re-publishes ltsboot artifacts (`io.github.ltsboot.*:<artifactId>:X.Y.Z.N`, see ADR-000/ADR-002) to a private Maven
 repository (Nexus / Artifactory) under the **original** coordinates `org.springframework[.boot|.security]:<artifactId>:X.Y.Z.N`,
 so an organization can adopt the fork by changing only the version number.
