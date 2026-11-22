@@ -32,6 +32,15 @@ LTS_DEPLOY_USER=... LTS_DEPLOY_PASSWORD=... ./relocator.sh --network net deploy 
   mapped). Only artifacts present in the input are rewritten. Used to synthesize test input from Maven Central.
 * `deploy`: HTTP PUT of every file (checksums and signatures included) with Basic auth. Release repositories must
   allow the upload; an existing release is not overwritten unless the repository allows redeploy.
+* `relocate --reverse --pom-metadata ltsboot-metadata.json --version 5.3.39.1 --version 5.7.14.1 --version 2.7.18.1`: the
+  Maven Central staging step. Pass every line of a release in one run so cross-line references (Boot -> Framework) are
+  mapped; the project metadata (name, description, url, organization, developers, scm, issueManagement) is replaced
+  with the ltsboot values, licenses are kept.
+* `sign --repo-dir DIR [--sign-key ...]`: checksums (+ `.asc`) for every file of a layout (e.g. the `lts-bom` POMs).
+* `bundle --repo-dir DIR --out X.zip [--allow-unsigned]`: checks the Central Portal requirements (POM metadata, `-sources`/
+  `-javadoc` jars for non-pom packaging, md5/sha1, `.asc`, no SNAPSHOT) and writes the upload zip.
+* `central-upload --bundle X.zip --name N [--publishing-type USER_MANAGED]` / `central-status --id ID`: Central Portal
+  Publisher API with `LTS_CENTRAL_USER`/`LTS_CENTRAL_TOKEN`. USER_MANAGED (default) means a human must click Publish.
 * `fetch`: helper that downloads pom/jar/sources (+ upstream `.sha1`) from a repository (default Maven Central).
 * `mapping.json`: public groupId -> original groupId (derived from ADR-002).
 

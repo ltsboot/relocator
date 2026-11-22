@@ -1,0 +1,22 @@
+{
+  "_comment": "Project metadata written into every POM published to Maven Central (relocate --reverse --pom-metadata). Templates: {artifactId}, {original_name}.",
+  "_common": {
+    "organization": {"name": "ltsboot", "url": "https://github.com/ltsboot"},
+    "developers": [{"id": "ltsboot", "name": "The ltsboot contributors", "url": "https://github.com/ltsboot"}]
+  },
+  "io.github.ltsboot.framework": {
+    "name": "ltsboot framework: {artifactId}",
+    "description": "{original_name}: long-term support build of the Spring Framework 5.3.39 module {artifactId} with security fixes. ltsboot is not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.",
+    "repository": "https://github.com/ltsboot/framework"
+  },
+  "io.github.ltsboot.security": {
+    "name": "ltsboot security: {artifactId}",
+    "description": "{original_name}: long-term support build of the Spring Security 5.7.14 module {artifactId} with security fixes. ltsboot is not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.",
+    "repository": "https://github.com/ltsboot/security"
+  },
+  "io.github.ltsboot.boot": {
+    "name": "ltsboot boot: {artifactId}",
+    "description": "{original_name}: long-term support build of the Spring Boot 2.7.18 module {artifactId} with security fixes. ltsboot is not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.",
+    "repository": "https://github.com/ltsboot/boot"
+  }
+}

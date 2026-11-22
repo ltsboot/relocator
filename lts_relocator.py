@@ -6,6 +6,9 @@
 Sub-commands:
   relocate  rewrite a Maven repository layout (POMs, Gradle .module, checksums, optional GPG signatures)
   deploy    PUT a repository layout to a Maven repository manager (Nexus / Artifactory)
+  sign      write checksums (+ .asc) for every file of a repository layout (e.g. the lts-bom POMs)
+  bundle    check the Maven Central Portal requirements and zip a repository layout
+  central-upload / central-status   Central Portal Publisher API (USER_MANAGED by default: a human clicks Publish)
   fetch     download artifacts (pom, jar, sources + upstream .sha1) from a Maven repository, for tests
 
 `relocate` forward (default): io.github.ltsboot.* -> org.springframework.*, version unchanged (X.Y.Z.N).
@@ -37,10 +40,11 @@ _COORD_PARENTS = {"parent", "dependency", "exclusion", "plugin", "extension"}
 
 
 class _Node:
-    __slots__ = ("name", "open_end", "close_start", "children", "parent")
+    __slots__ = ("name", "start", "open_end", "close_start", "end", "children", "parent")
 
-    def __init__(self, name, open_end, parent):
+    def __init__(self, name, open_end, parent, start=0):
         self.name, self.open_end, self.close_start, self.children, self.parent = name, open_end, None, [], parent
+        self.start, self.end = start, None
 
 
 def _parse(text):
@@ -52,13 +56,13 @@ def _parse(text):
         closing, name, selfclose = m.group(1), m.group(2), m.group(4)
         if closing:
             if cur.name == name and cur.parent is not None:
-                cur.close_start = m.start()
+                cur.close_start, cur.end = m.start(), m.end()
                 cur = cur.parent
         else:
-            node = _Node(name, m.end(), cur)
+            node = _Node(name, m.end(), cur, m.start())
             cur.children.append(node)
             if selfclose:
-                node.close_start = m.end()
+                node.close_start = node.end = m.end()
             else:
                 cur = node
     return root
@@ -109,6 +113,58 @@ def rewrite_pom(text, map_gav):
     return text
 
 
+# ---------------------------------------------------------------- POM project metadata (Maven Central)
+
+METADATA_ELEMENTS = ("name", "description", "url", "organization", "licenses", "developers", "scm", "issueManagement")
+APACHE = ("<licenses>\n    <license>\n      <name>Apache License, Version 2.0</name>\n"
+          "      <url>https://www.apache.org/licenses/LICENSE-2.0</url>\n      <distribution>repo</distribution>\n"
+          "    </license>\n  </licenses>")
+
+
+def _esc(v):
+    return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def apply_metadata(text, meta, artifact):
+    """Replace the project-level name/description/url/organization/developers/scm/issueManagement of a POM with the
+    ltsboot values in `meta` (one entry of the --pom-metadata file); licenses are kept (Apache 2.0 added if absent).
+    Templates may use {artifactId} and {original_name}."""
+    doc = _parse(text)
+    project = next((c for c in doc.children if c.name == "project"), None)
+    if project is None:
+        raise ValueError("no <project> element")
+    top = {c.name: c for c in project.children}
+    orig_name = text[top["name"].open_end:top["name"].close_start].strip() if "name" in top else artifact
+    fmt = lambda v: v.format(artifactId=artifact, original_name=orig_name)
+    repo = meta["repository"]
+    block = ["<name>%s</name>" % _esc(fmt(meta["name"])), "<description>%s</description>" % _esc(fmt(meta["description"])),
+             "<url>%s</url>" % repo,
+             "<organization>\n    <name>%s</name>\n    <url>%s</url>\n  </organization>" % (
+                 _esc(meta["organization"]["name"]), meta["organization"]["url"])]
+    lic = top.get("licenses")
+    block.append(text[lic.start:lic.end] if lic is not None else APACHE)
+    block.append("<developers>\n" + "".join(
+        "    <developer>\n      <id>%s</id>\n      <name>%s</name>\n      <url>%s</url>\n    </developer>\n" % (
+            d["id"], _esc(d["name"]), d["url"]) for d in meta["developers"]) + "  </developers>")
+    block.append("<scm>\n    <connection>scm:git:%s.git</connection>\n    <developerConnection>scm:git:%s.git"
+                 "</developerConnection>\n    <url>%s</url>\n  </scm>" % (repo, repo, repo))
+    block.append("<issueManagement>\n    <system>GitHub</system>\n    <url>%s/issues</url>\n  </issueManagement>" % repo)
+    remove = sorted((top[n] for n in METADATA_ELEMENTS if n in top), key=lambda n: n.start)
+    anchor = top.get("version") or top.get("artifactId")
+    if anchor is None:
+        raise ValueError("POM without project artifactId")
+    edits = [(n.start, n.end, "") for n in remove]
+    edits.append((anchor.end, anchor.end, "".join("\n  " + b for b in block)))
+    for st, en, new in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        if not new:  # drop the element and the whitespace before it on its line
+            while st > 0 and text[st - 1] in " \t":
+                st -= 1
+            if st > 0 and text[st - 1] == "\n":
+                st -= 1
+        text = text[:st] + new + text[en:]
+    return text
+
+
 # ---------------------------------------------------------------- Gradle module metadata
 
 def rewrite_module(text, map_gav):
@@ -156,14 +212,14 @@ def load_mapping(path):
     return groups
 
 
-def discover(src, src_groups, only_version):
+def discover(src, src_groups, only_versions):
     """Yield (group, artifact, version, filename, abspath) for files in a Maven repo layout."""
     for dirpath, _dirs, files in os.walk(src):
         rel = os.path.relpath(dirpath, src).split(os.sep)
         if len(rel) < 3 or rel == ["."]:
             continue
         group, art, ver = ".".join(rel[:-2]), rel[-2], rel[-1]
-        if group not in src_groups or (only_version and ver != only_version):
+        if group not in src_groups or (only_versions and ver not in only_versions):
             continue
         for f in sorted(files):
             if f in SKIP_NAMES or f.endswith(SKIP_SUFFIXES):
@@ -196,7 +252,8 @@ def relocate(args):
         group_map = {v: k for k, v in mapping.items()}
     else:
         group_map = dict(mapping)
-    items = list(discover(args.source, set(group_map), args.version))
+    # all lines in ONE pass: cross-line references (Boot -> Framework 5.3.39.1) must be mapped too
+    items = list(discover(args.source, set(group_map), set(args.version or ())))
     if not items:
         raise SystemExit("nothing to relocate under %s for groups %s" % (args.source, sorted(group_map)))
     known = {(g, a) for g, a, *_ in items}
@@ -211,6 +268,10 @@ def relocate(args):
     if args.sign_key:
         if not shutil.which("gpg"):
             raise SystemExit("gpg not found")
+    pom_meta = None
+    if args.pom_metadata:
+        with open(args.pom_metadata, encoding="utf-8") as fh:
+            pom_meta = json.load(fh)
     count = 0
     for group, art, ver, fname, path in items:
         nver = version_map.get(ver, ver)
@@ -223,6 +284,11 @@ def relocate(args):
         if fname.endswith(".pom"):
             with open(path, encoding="utf-8") as fh:
                 new = rewrite_pom(fh.read(), map_gav)
+            if pom_meta is not None:
+                meta = pom_meta.get(group_map[group])
+                if meta is None:
+                    raise SystemExit("--pom-metadata has no entry for %s" % group_map[group])
+                new = apply_metadata(new, dict(pom_meta.get("_common", {}), **meta), art)
             with open(out, "w", encoding="utf-8", newline="") as fh:
                 fh.write(new)
         elif fname.endswith(".module"):
@@ -237,6 +303,136 @@ def relocate(args):
             gpg_sign(out, args.sign_key, args.gpg_home, args.gpg_passphrase_file)
         count += 1
     print("relocated %d files (%d artifacts) -> %s" % (count, len(known), args.dest))
+
+
+# ---------------------------------------------------------------- sign (any repository layout, e.g. lts-bom)
+
+def _payloads(repo_dir):
+    for dirpath, _d, fs in os.walk(repo_dir):
+        for f in sorted(fs):
+            if f in SKIP_NAMES or f.endswith(SKIP_SUFFIXES):
+                continue
+            yield os.path.join(dirpath, f)
+
+
+def sign(args):
+    if args.sign_key and not shutil.which("gpg"):
+        raise SystemExit("gpg not found")
+    n = 0
+    for path in _payloads(args.repo_dir):
+        write_checksums(path)
+        if args.sign_key:
+            gpg_sign(path, args.sign_key, args.gpg_home, args.gpg_passphrase_file)
+        n += 1
+    print("checksummed%s %d files in %s" % (" and signed" if args.sign_key else "", n, args.repo_dir))
+
+
+# ---------------------------------------------------------------- bundle (Maven Central Portal)
+
+REQUIRED_POM = ("name", "description", "url", "licenses", "developers", "scm")
+
+
+def check_central(repo_dir, require_signatures=True):
+    """Return a list of problems that would make the Central Portal reject the deployment."""
+    problems = []
+    for dirpath, _d, fs in os.walk(repo_dir):
+        poms = [f for f in fs if f.endswith(".pom")]
+        if not poms:
+            continue
+        rel = os.path.relpath(dirpath, repo_dir)
+        parts = rel.split(os.sep)
+        art, ver = parts[-2], parts[-1]
+        if ver.endswith("-SNAPSHOT"):
+            problems.append("%s: SNAPSHOT version" % rel)
+        pom = "%s-%s.pom" % (art, ver)
+        if pom not in fs:
+            problems.append("%s: missing %s" % (rel, pom))
+            continue
+        text = open(os.path.join(dirpath, pom), encoding="utf-8").read()
+        project = next((c for c in _parse(text).children if c.name == "project"), None)
+        top = {c.name: c for c in project.children} if project is not None else {}
+        for el in REQUIRED_POM:
+            node = top.get(el)
+            if node is None or not text[node.open_end:node.close_start].strip():
+                problems.append("%s: POM lacks <%s>" % (rel, el))
+        scm = top.get("scm")
+        if scm is not None and not any(c.name in ("connection", "url") for c in scm.children):
+            problems.append("%s: <scm> needs connection/url" % rel)
+        pk = top.get("packaging")
+        packaging = text[pk.open_end:pk.close_start].strip() if pk is not None else "jar"
+        if packaging != "pom" and "%s-%s.jar" % (art, ver) in fs:
+            for cls in ("sources", "javadoc"):
+                if "%s-%s-%s.jar" % (art, ver, cls) not in fs:
+                    problems.append("%s: missing -%s.jar" % (rel, cls))
+        for f in fs:
+            if f in SKIP_NAMES or f.endswith(SKIP_SUFFIXES):
+                continue
+            for ext in (".md5", ".sha1"):
+                if f + ext not in fs:
+                    problems.append("%s/%s: missing %s" % (rel, f, ext))
+            if require_signatures and f + ".asc" not in fs:
+                problems.append("%s/%s: missing .asc" % (rel, f))
+    return problems
+
+
+def bundle(args):
+    import zipfile
+    problems = check_central(args.repo_dir, not args.allow_unsigned)
+    for pr in problems:
+        print("PROBLEM", pr)
+    if problems:
+        raise SystemExit("%d problem(s): the Central Portal would reject this bundle" % len(problems))
+    n = 0
+    with zipfile.ZipFile(args.out, "w", zipfile.ZIP_DEFLATED) as z:
+        for dirpath, _d, fs in os.walk(args.repo_dir):
+            for f in sorted(fs):
+                if f in SKIP_NAMES or f.endswith((".lastUpdated", ".repositories")):
+                    continue
+                full = os.path.join(dirpath, f)
+                z.write(full, os.path.relpath(full, args.repo_dir).replace(os.sep, "/"))
+                n += 1
+    print("bundle %s: %d files, Central checks passed%s" % (args.out, n, " (UNSIGNED: dry run only)" if args.allow_unsigned else ""))
+
+
+# ---------------------------------------------------------------- Central Portal Publisher API
+
+CENTRAL_API = "https://central.sonatype.com/api/v1/publisher"
+
+
+def _central_auth():
+    user, token = os.environ.get("LTS_CENTRAL_USER"), os.environ.get("LTS_CENTRAL_TOKEN")
+    if not user or not token:
+        raise SystemExit("set LTS_CENTRAL_USER / LTS_CENTRAL_TOKEN (Central Portal user token)")
+    return "Bearer " + base64.b64encode(("%s:%s" % (user, token)).encode()).decode()
+
+
+def central_upload(args):
+    """Upload a bundle. USER_MANAGED (default): the Portal validates it and a human must click Publish."""
+    import urllib.parse
+    import uuid
+    boundary = uuid.uuid4().hex
+    with open(args.bundle, "rb") as fh:
+        payload = fh.read()
+    body = (("--%s\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n") % (boundary, os.path.basename(args.bundle))).encode()
+    body += payload + ("\r\n--%s--\r\n" % boundary).encode()
+    q = urllib.parse.urlencode({"name": args.name, "publishingType": args.publishing_type})
+    req = urllib.request.Request("%s/upload?%s" % (CENTRAL_API, q), data=body, method="POST")
+    req.add_header("Authorization", _central_auth())
+    req.add_header("Content-Type", "multipart/form-data; boundary=%s" % boundary)
+    with urllib.request.urlopen(req, timeout=600) as r:
+        print("deployment id:", r.read().decode().strip())
+    if args.publishing_type == "USER_MANAGED":
+        print("validated deployments wait for a human: Publish at https://central.sonatype.com/publishing/deployments")
+
+
+def central_status(args):
+    import urllib.parse
+    req = urllib.request.Request("%s/status?%s" % (CENTRAL_API, urllib.parse.urlencode({"id": args.id})), data=b"", method="POST")
+    req.add_header("Authorization", _central_auth())
+    with urllib.request.urlopen(req, timeout=60) as r:
+        d = json.loads(r.read().decode())
+    print(json.dumps(d, indent=2))
 
 
 # ---------------------------------------------------------------- deploy
@@ -316,13 +512,33 @@ def main(argv=None):
     r.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "mapping.json"))
     r.add_argument("--source", required=True)
     r.add_argument("--dest", required=True)
-    r.add_argument("--version", help="only process this version")
+    r.add_argument("--version", action="append", help="only process this version (repeatable: pass every line of a release)")
     r.add_argument("--reverse", action="store_true")
     r.add_argument("--version-map", action="append", default=[], metavar="OLD=NEW")
     r.add_argument("--sign-key", help="GPG key id/fingerprint; writes .asc for every file")
     r.add_argument("--gpg-home")
     r.add_argument("--gpg-passphrase-file")
+    r.add_argument("--pom-metadata", help="JSON with ltsboot project metadata per target groupId (Maven Central)")
     r.set_defaults(fn=relocate)
+    sg = sub.add_parser("sign", help="(re)write checksums and optional .asc for every file of a repository layout")
+    sg.add_argument("--repo-dir", required=True)
+    sg.add_argument("--sign-key")
+    sg.add_argument("--gpg-home")
+    sg.add_argument("--gpg-passphrase-file")
+    sg.set_defaults(fn=sign)
+    b = sub.add_parser("bundle", help="check Central Portal requirements and zip a repository layout")
+    b.add_argument("--repo-dir", required=True)
+    b.add_argument("--out", required=True)
+    b.add_argument("--allow-unsigned", action="store_true", help="dry run without signatures (never upload it)")
+    b.set_defaults(fn=bundle)
+    cu = sub.add_parser("central-upload", help="upload a bundle to the Central Portal (LTS_CENTRAL_USER/LTS_CENTRAL_TOKEN)")
+    cu.add_argument("--bundle", required=True)
+    cu.add_argument("--name", required=True)
+    cu.add_argument("--publishing-type", choices=("USER_MANAGED", "AUTOMATIC"), default="USER_MANAGED")
+    cu.set_defaults(fn=central_upload)
+    cs = sub.add_parser("central-status")
+    cs.add_argument("--id", required=True)
+    cs.set_defaults(fn=central_status)
     d = sub.add_parser("deploy")
     d.add_argument("--repo-dir", required=True)
     d.add_argument("--url", required=True, help="repository URL, e.g. https://nexus/repository/maven-releases")

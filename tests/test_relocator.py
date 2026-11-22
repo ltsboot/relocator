@@ -97,3 +97,122 @@ class RelocateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CENTRAL_META = {
+    "organization": {"name": "ltsboot", "url": "https://github.com/ltsboot"},
+    "developers": [{"id": "ltsboot", "name": "The ltsboot contributors", "url": "https://github.com/ltsboot"}],
+    "name": "ltsboot framework: {artifactId}",
+    "description": "{original_name}: LTS build of {artifactId}.",
+    "repository": "https://github.com/ltsboot/framework",
+}
+UPSTREAM_POM = """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.ltsboot.framework</groupId>
+  <artifactId>spring-core</artifactId>
+  <version>5.3.39.1</version>
+  <name>Spring Core</name>
+  <description>Spring Core</description>
+  <url>https://github.com/spring-projects/spring-framework</url>
+  <organization>
+    <name>Spring IO</name>
+    <url>https://spring.io/projects/spring-framework</url>
+  </organization>
+  <licenses>
+    <license><name>Apache License, Version 2.0</name><url>https://www.apache.org/licenses/LICENSE-2.0</url></license>
+  </licenses>
+  <developers>
+    <developer><id>jhoeller</id><name>Juergen Hoeller</name></developer>
+  </developers>
+  <scm>
+    <url>https://github.com/spring-projects/spring-framework</url>
+  </scm>
+  <issueManagement><system>GitHub</system><url>https://github.com/spring-projects/spring-framework/issues</url></issueManagement>
+  <dependencies>
+    <dependency><groupId>io.github.ltsboot.framework</groupId><artifactId>spring-jcl</artifactId><version>5.3.39.1</version></dependency>
+  </dependencies>
+</project>
+"""
+
+
+class CentralTests(unittest.TestCase):
+    def test_apply_metadata_replaces_project_metadata_only(self):
+        out = r.apply_metadata(UPSTREAM_POM, CENTRAL_META, "spring-core")
+        self.assertNotIn("spring-projects", out)
+        self.assertNotIn("Spring IO", out)
+        self.assertNotIn("jhoeller", out)
+        self.assertIn("<name>ltsboot framework: spring-core</name>", out)
+        self.assertIn("<description>Spring Core: LTS build of spring-core.</description>", out)
+        self.assertIn("<connection>scm:git:https://github.com/ltsboot/framework.git</connection>", out)
+        self.assertIn("<url>https://github.com/ltsboot/framework/issues</url>", out)
+        self.assertEqual(out.count("<licenses>"), 1)
+        self.assertIn("<artifactId>spring-jcl</artifactId>", out)  # dependencies untouched
+        self.assertEqual(out.count("<name>"), 4)  # project, organization, license, developer
+        r._parse(out)  # still well-formed for our parser
+
+    def _layout(self, d, packaging_pom=False, sources=True, signed=True):
+        v = os.path.join(d, "io", "github", "ltsboot", "framework", "spring-core", "5.3.39.1")
+        os.makedirs(v)
+        pom = r.apply_metadata(UPSTREAM_POM, CENTRAL_META, "spring-core")
+        if packaging_pom:
+            pom = pom.replace("<modelVersion>4.0.0</modelVersion>", "<modelVersion>4.0.0</modelVersion><packaging>pom</packaging>")
+        files = {"spring-core-5.3.39.1.pom": pom}
+        if not packaging_pom:
+            files["spring-core-5.3.39.1.jar"] = "jar"
+            files["spring-core-5.3.39.1-javadoc.jar"] = "jd"
+            if sources:
+                files["spring-core-5.3.39.1-sources.jar"] = "src"
+        for f, c in files.items():
+            p = os.path.join(v, f)
+            open(p, "w").write(c)
+            r.write_checksums(p)
+            if signed:
+                open(p + ".asc", "w").write("sig")
+        return v
+
+    def test_check_central_accepts_complete_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._layout(d)
+            self.assertEqual(r.check_central(d), [])
+
+    def test_check_central_reports_missing_sources_and_signatures(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._layout(d, sources=False, signed=False)
+            problems = r.check_central(d)
+            self.assertTrue(any("missing -sources.jar" in p for p in problems))
+            self.assertTrue(any("missing .asc" in p for p in problems))
+            self.assertEqual([p for p in r.check_central(d, require_signatures=False) if ".asc" in p], [])
+
+    def test_check_central_pom_packaging_needs_no_jars(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._layout(d, packaging_pom=True)
+            self.assertEqual(r.check_central(d), [])
+
+    def test_check_central_reports_missing_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = self._layout(d)
+            p = os.path.join(v, "spring-core-5.3.39.1.pom")
+            open(p, "w").write(UPSTREAM_POM.replace("<developers>", "<x>").replace("</developers>", "</x>"))
+            self.assertTrue(any("lacks <developers>" in pr for pr in r.check_central(d)))
+
+    def test_reverse_maps_cross_line_references_when_all_versions_relocated_together(self):
+        # Boot POM -> org.springframework:spring-core:5.3.39.1 must become io.github.ltsboot.framework (it exists only there)
+        boot_pom = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+                    '<groupId>org.springframework.boot</groupId><artifactId>spring-boot</artifactId><version>2.7.18.1</version>'
+                    '<dependencies><dependency><groupId>org.springframework</groupId><artifactId>spring-core</artifactId>'
+                    '<version>5.3.39.1</version></dependency></dependencies></project>')
+        core_pom = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+                    '<groupId>org.springframework</groupId><artifactId>spring-core</artifactId><version>5.3.39.1</version></project>')
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "in"), os.path.join(d, "out")
+            for g, a, v, t in (("org/springframework/boot", "spring-boot", "2.7.18.1", boot_pom),
+                               ("org/springframework", "spring-core", "5.3.39.1", core_pom),
+                               ("org/springframework", "spring-core", "5.2.6.RELEASE", core_pom)):
+                p = os.path.join(src, g, a, v)
+                os.makedirs(p)
+                open(os.path.join(p, "%s-%s.pom" % (a, v)), "w").write(t)
+            r.main(["relocate", "--reverse", "--source", src, "--dest", dst, "--version", "2.7.18.1", "--version", "5.3.39.1"])
+            out = open(os.path.join(dst, "io/github/ltsboot/boot/spring-boot/2.7.18.1/spring-boot-2.7.18.1.pom")).read()
+            self.assertIn("<groupId>io.github.ltsboot.framework</groupId><artifactId>spring-core</artifactId>", out)
+            self.assertFalse(os.path.exists(os.path.join(dst, "io/github/ltsboot/framework/spring-core/5.2.6.RELEASE")))
