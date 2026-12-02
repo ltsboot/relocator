@@ -216,3 +216,74 @@ class CentralTests(unittest.TestCase):
             out = open(os.path.join(dst, "io/github/ltsboot/boot/spring-boot/2.7.18.1/spring-boot-2.7.18.1.pom")).read()
             self.assertIn("<groupId>io.github.ltsboot.framework</groupId><artifactId>spring-core</artifactId>", out)
             self.assertFalse(os.path.exists(os.path.join(dst, "io/github/ltsboot/framework/spring-core/5.2.6.RELEASE")))
+
+    def test_kafka_metadata_mapping_and_version_aware_cross_line_relocation(self):
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        mapping = r.load_mapping(os.path.join(root_dir, "mapping.json"))
+        self.assertEqual(mapping["io.github.ltsboot.kafka"], "org.springframework.kafka")
+        meta = json.load(open(os.path.join(root_dir, "ltsboot-metadata.json"), encoding="utf-8"))
+        self.assertEqual(meta["io.github.ltsboot.kafka"]["repository"], "https://github.com/ltsboot/kafka")
+        self.assertIn("not affiliated", meta["io.github.ltsboot.kafka"]["description"])
+
+        kafka_pom = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+            '<groupId>org.springframework.kafka</groupId><artifactId>spring-kafka</artifactId><version>2.8.11.1</version>'
+            '<name>Spring Kafka Support</name>'
+            '<dependencies>'
+            '<dependency><groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>5.3.24</version></dependency>'
+            '</dependencies></project>'
+        )
+        boot_bom = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+            '<groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>2.7.18.1</version>'
+            '<packaging>pom</packaging><name>spring-boot-dependencies</name>'
+            '<properties><spring-framework.version>5.3.39.1</spring-framework.version><spring-kafka.version>2.8.11</spring-kafka.version></properties>'
+            '<dependencyManagement><dependencies>'
+            '<dependency><groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>${spring-framework.version}</version></dependency>'
+            '<dependency><groupId>org.springframework.kafka</groupId><artifactId>spring-kafka</artifactId><version>${spring-kafka.version}</version></dependency>'
+            '</dependencies></dependencyManagement></project>'
+        )
+        ctx_pom = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+            '<groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>5.3.39.1</version>'
+            '<name>Spring Context</name></project>'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            src, dst, fwd_dst = os.path.join(d, "in"), os.path.join(d, "out"), os.path.join(d, "fwd")
+            for g, a, v, t, jars in (
+                ("org/springframework", "spring-context", "5.3.39.1", ctx_pom, True),
+                ("org/springframework/boot", "spring-boot-dependencies", "2.7.18.1", boot_bom, False),
+                ("org/springframework/kafka", "spring-kafka", "2.8.11.1", kafka_pom, True),
+            ):
+                p = os.path.join(src, g, a, v)
+                os.makedirs(p)
+                open(os.path.join(p, "%s-%s.pom" % (a, v)), "w").write(t)
+                if jars:
+                    for suf in (".jar", "-sources.jar", "-javadoc.jar"):
+                        open(os.path.join(p, "%s-%s%s" % (a, v, suf)), "wb").write(b"jar")
+            r.main([
+                "relocate", "--reverse",
+                "--source", src, "--dest", dst,
+                "--version", "5.3.39.1", "--version", "2.7.18.1", "--version", "2.8.11.1",
+                "--pom-metadata", os.path.join(root_dir, "ltsboot-metadata.json"),
+            ])
+            k_out_dir = os.path.join(dst, "io/github/ltsboot/kafka/spring-kafka/2.8.11.1")
+            k_out = open(os.path.join(k_out_dir, "spring-kafka-2.8.11.1.pom")).read()
+            self.assertIn("<groupId>io.github.ltsboot.kafka</groupId>", k_out)
+            self.assertIn("<name>ltsboot kafka: spring-kafka</name>", k_out)
+            self.assertIn("<url>https://github.com/ltsboot/kafka</url>", k_out)
+            # 5.3.24 is upstream (not 5.3.39.1), so it must remain org.springframework
+            self.assertIn("<groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>5.3.24</version>", k_out)
+            # Boot BOM manages spring-framework 5.3.39.1 (rewritten) and upstream spring-kafka 2.8.11 (untouched)
+            b_out = open(os.path.join(dst, "io/github/ltsboot/boot/spring-boot-dependencies/2.7.18.1/spring-boot-dependencies-2.7.18.1.pom")).read()
+            self.assertIn("<groupId>io.github.ltsboot.framework</groupId><artifactId>spring-context</artifactId><version>${spring-framework.version}</version>", b_out)
+            self.assertIn("<groupId>org.springframework.kafka</groupId><artifactId>spring-kafka</artifactId><version>${spring-kafka.version}</version>", b_out)
+            # Central metadata/jar checks pass (unsigned dry-run)
+            self.assertEqual(r.check_central(dst, require_signatures=False), [])
+            # Forward relocation back to org.springframework.kafka works
+            r.main(["relocate", "--source", dst, "--dest", fwd_dst, "--version", "2.8.11.1"])
+            k_fwd = open(os.path.join(fwd_dst, "org/springframework/kafka/spring-kafka/2.8.11.1/spring-kafka-2.8.11.1.pom")).read()
+            self.assertIn("<groupId>org.springframework.kafka</groupId>", k_fwd)

@@ -18,5 +18,10 @@
     "name": "ltsboot boot: {artifactId}",
     "description": "{original_name}: long-term support build of the Spring Boot 2.7.18 module {artifactId} with security fixes. ltsboot is not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.",
     "repository": "https://github.com/ltsboot/boot"
+  },
+  "io.github.ltsboot.kafka": {
+    "name": "ltsboot kafka: {artifactId}",
+    "description": "{original_name}: long-term support build of the Spring for Apache Kafka 2.8.11 module {artifactId} with security fixes. ltsboot is not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.",
+    "repository": "https://github.com/ltsboot/kafka"
   }
 }

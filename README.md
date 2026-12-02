@@ -11,8 +11,8 @@ This repository holds the two consumption tools of ltsboot:
 
 ltsboot is an independent project, not affiliated with, endorsed by or sponsored by Broadcom Inc. or VMware.
 
-Re-publishes ltsboot artifacts (`io.github.ltsboot.*:<artifactId>:X.Y.Z.N`, see ADR-000/ADR-002) to a private Maven
-repository (Nexus / Artifactory) under the **original** coordinates `org.springframework[.boot|.security]:<artifactId>:X.Y.Z.N`,
+Re-publishes ltsboot artifacts (`io.github.ltsboot.*:<artifactId>:X.Y.Z.N`, see ADR-000/ADR-002/ADR-016) to a private Maven
+repository (Nexus / Artifactory) under the **original** coordinates `org.springframework[.boot|.security|.kafka]:<artifactId>:X.Y.Z.N`,
 so an organization can adopt the fork by changing only the version number.
 
 Python 3 standard library only; the `gpg` binary is needed only for signing. A containerized runner is provided.
@@ -32,10 +32,11 @@ LTS_DEPLOY_USER=... LTS_DEPLOY_PASSWORD=... ./relocator.sh --network net deploy 
   mapped). Only artifacts present in the input are rewritten. Used to synthesize test input from Maven Central.
 * `deploy`: HTTP PUT of every file (checksums and signatures included) with Basic auth. Release repositories must
   allow the upload; an existing release is not overwritten unless the repository allows redeploy.
-* `relocate --reverse --pom-metadata ltsboot-metadata.json --version 5.3.39.1 --version 5.7.14.1 --version 2.7.18.1`: the
-  Maven Central staging step. Pass every line of a release in one run so cross-line references (Boot -> Framework) are
-  mapped; the project metadata (name, description, url, organization, developers, scm, issueManagement) is replaced
-  with the ltsboot values, licenses are kept.
+* `relocate --reverse --pom-metadata ltsboot-metadata.json --version 5.3.39.1 --version 5.7.14.1 --version 2.7.18.1 --version 2.8.11.1`: the
+  Maven Central staging step. Pass every line of a release in one run so cross-line references pointing at relocated
+  versions (Boot -> Framework 5.3.39.1) are mapped while references to upstream versions (e.g. Kafka -> Framework 5.3.24)
+  stay untouched; the project metadata (name, description, url, organization, developers, scm, issueManagement) is
+  replaced with the ltsboot values, licenses are kept.
 * `sign --repo-dir DIR [--sign-key ...]`: checksums (+ `.asc`) for every file of a layout (e.g. the `lts-bom` POMs).
 * `bundle --repo-dir DIR --out X.zip [--allow-unsigned]`: checks the Central Portal requirements (POM metadata, `-sources`/
   `-javadoc` jars for non-pom packaging, md5/sha1, `.asc`, no SNAPSHOT) and writes the upload zip.

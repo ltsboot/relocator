@@ -86,26 +86,50 @@ def rewrite_pom(text, map_gav):
     def val(n):
         return text[n.open_end:n.close_start].strip() if n is not None else None
 
+    def _child_node(node, name):
+        return next((c for c in node.children if c.name == name), None)
+
+    props = {}
+    props_node = _child_node(project, "properties")
+    if props_node is not None:
+        for c in props_node.children:
+            if c.close_start is not None and not c.children:
+                props[c.name] = val(c)
+    parent_node = _child_node(project, "parent")
+    parent_ver = val(_child(parent_node, "version")) if parent_node is not None else None
+    root_ver = val(_child(project, "version")) or parent_ver
+    if root_ver and "${" not in root_ver:
+        props["project.version"] = root_ver
+    if parent_ver and "${" not in parent_ver:
+        props["project.parent.version"] = parent_ver
+
+    def resolve_ver(raw):
+        if not raw:
+            return None
+        if "${" not in raw:
+            return raw
+        if raw.startswith("${") and raw.endswith("}") and "${" not in raw[2:-1]:
+            resolved = props.get(raw[2:-1])
+            if resolved and "${" not in resolved:
+                return resolved
+        return None
+
     def visit(node, is_root=False):
         if node.name in _COORD_PARENTS or is_root:
             g, a, v = _child(node, "groupId"), _child(node, "artifactId"), _child(node, "version")
             group, art, ver = val(g), val(a), val(v)
             if is_root and group is None:  # inherited from <parent>
-                p = _child_node(node, "parent")
-                group = val(_child(p, "groupId")) if p is not None else None
+                group = val(_child(parent_node, "groupId")) if parent_node is not None else None
             if group and art and "${" not in group and "${" not in art:
-                res = map_gav(group, art, ver if ver and "${" not in ver else None)
+                res = map_gav(group, art, resolve_ver(ver))
                 if res:
                     ng, nv = res
                     if g is not None and ng != group:
                         edits.append((g.open_end, g.close_start, ng))
-                    if v is not None and ver and nv and nv != ver:
+                    if v is not None and ver and "${" not in ver and nv and nv != ver:
                         edits.append((v.open_end, v.close_start, nv))
         for c in node.children:
             visit(c)
-
-    def _child_node(node, name):
-        return next((c for c in node.children if c.name == name), None)
 
     visit(project, True)
     for s, e, new in sorted(edits, reverse=True):
@@ -191,7 +215,7 @@ def rewrite_module(text, map_gav):
             g, m, ver = dep.get("group"), dep.get("module"), dep.get("version", {})
             if not g or not m:
                 continue
-            req = ver.get("requires") if isinstance(ver, dict) else None
+            req = (ver.get("requires") or ver.get("strictly") or ver.get("prefers")) if isinstance(ver, dict) else None
             res = map_gav(g, m, req)
             if res:
                 dep["group"] = res[0]
@@ -257,12 +281,16 @@ def relocate(args):
     if not items:
         raise SystemExit("nothing to relocate under %s for groups %s" % (args.source, sorted(group_map)))
     known = {(g, a) for g, a, *_ in items}
+    known_versions = {(g, a, v) for g, a, v, *_ in items}
 
     def map_gav(group, art, ver):
         if group not in group_map:
             return None
-        if args.reverse and (group, art) not in known:  # original groupIds are shared with upstream: only touch our artifacts
-            return None
+        if args.reverse:  # original groupIds are shared with upstream: only touch artifacts/versions in this pass
+            if (group, art) not in known:
+                return None
+            if ver is not None and (group, art, ver) not in known_versions:
+                return None
         return group_map[group], version_map.get(ver, ver) if ver else ver
 
     if args.sign_key:
