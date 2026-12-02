@@ -137,6 +137,18 @@ UPSTREAM_POM = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class CentralTests(unittest.TestCase):
+    def test_apply_metadata_writes_inherited_coordinates(self):
+        pom = ("<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent>\n"
+               "    <groupId>io.github.ltsboot.boot</groupId>\n    <artifactId>spring-boot-dependencies</artifactId>\n"
+               "    <version>2.7.18.1</version>\n  </parent>\n  <artifactId>spring-boot-starter-parent</artifactId>\n"
+               "  <packaging>pom</packaging>\n</project>\n")
+        out = r.apply_metadata(pom, CENTRAL_META, "spring-boot-starter-parent", "io.github.ltsboot.boot", "2.7.18.1")
+        self.assertIn("</parent>\n  <groupId>io.github.ltsboot.boot</groupId>\n  <artifactId>spring-boot-starter-parent</artifactId>\n"
+                      "  <version>2.7.18.1</version>", out)
+        explicit = r.apply_metadata(UPSTREAM_POM, CENTRAL_META, "spring-core", "x.y", "9.9")
+        self.assertNotIn("<groupId>x.y</groupId>", explicit)
+        self.assertNotIn("<version>9.9</version>", explicit)
+
     def test_apply_metadata_replaces_project_metadata_only(self):
         out = r.apply_metadata(UPSTREAM_POM, CENTRAL_META, "spring-core")
         self.assertNotIn("spring-projects", out)

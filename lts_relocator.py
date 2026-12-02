@@ -149,10 +149,11 @@ def _esc(v):
     return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def apply_metadata(text, meta, artifact):
+def apply_metadata(text, meta, artifact, group_id=None, version=None):
     """Replace the project-level name/description/url/organization/developers/scm/issueManagement of a POM with the
     ltsboot values in `meta` (one entry of the --pom-metadata file); licenses are kept (Apache 2.0 added if absent).
-    Templates may use {artifactId} and {original_name}."""
+    Templates may use {artifactId} and {original_name}. When the POM inherits its groupId or version from the parent,
+    `group_id` / `version` are written explicitly (the Central Portal validator does not resolve inherited coordinates)."""
     doc = _parse(text)
     project = next((c for c in doc.children if c.name == "project"), None)
     if project is None:
@@ -178,6 +179,11 @@ def apply_metadata(text, meta, artifact):
     if anchor is None:
         raise ValueError("POM without project artifactId")
     edits = [(n.start, n.end, "") for n in remove]
+    art_el = top.get("artifactId")
+    if group_id and "groupId" not in top and art_el is not None:
+        edits.append((art_el.start, art_el.start, "<groupId>%s</groupId>\n  " % group_id))
+    if version and "version" not in top:
+        block.insert(0, "<version>%s</version>" % version)
     edits.append((anchor.end, anchor.end, "".join("\n  " + b for b in block)))
     for st, en, new in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         if not new:  # drop the element and the whitespace before it on its line
@@ -316,7 +322,7 @@ def relocate(args):
                 meta = pom_meta.get(group_map[group])
                 if meta is None:
                     raise SystemExit("--pom-metadata has no entry for %s" % group_map[group])
-                new = apply_metadata(new, dict(pom_meta.get("_common", {}), **meta), art)
+                new = apply_metadata(new, dict(pom_meta.get("_common", {}), **meta), art, group_map[group], nver)
             with open(out, "w", encoding="utf-8", newline="") as fh:
                 fh.write(new)
         elif fname.endswith(".module"):
