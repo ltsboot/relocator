@@ -660,6 +660,10 @@ def bundle(args):
             for f in sorted(fs):
                 if f in SKIP_NAMES or f.endswith((".lastUpdated", ".repositories")):
                     continue
+                # Central needs only .md5/.sha1 next to each file (and its .asc); .sha256/.sha512 only count
+                # against the Portal's monthly file-count/size limits.
+                if not args.all_checksums and f.endswith((".sha256", ".sha512")):
+                    continue
                 full = os.path.join(dirpath, f)
                 z.write(full, os.path.relpath(full, args.repo_dir).replace(os.sep, "/"))
                 n += 1
@@ -808,6 +812,8 @@ def main(argv=None):
     b.add_argument("--repo-dir", required=True)
     b.add_argument("--out", required=True)
     b.add_argument("--allow-unsigned", action="store_true", help="dry run without signatures (never upload it)")
+    b.add_argument("--all-checksums", action="store_true",
+                   help="also include .sha256/.sha512 (default: only the .md5/.sha1 that Central requires)")
     b.set_defaults(fn=bundle)
     cu = sub.add_parser("central-upload", help="upload a bundle to the Central Portal (LTS_CENTRAL_USER/LTS_CENTRAL_TOKEN)")
     cu.add_argument("--bundle", required=True)

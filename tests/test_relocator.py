@@ -653,5 +653,28 @@ class JarDescriptorTests(unittest.TestCase):
             self.assertEqual(fwd_marker, marker_pom)
 
 
+
+class BundleTests(unittest.TestCase):
+    def test_bundle_keeps_only_md5_and_sha1_by_default(self):
+        import argparse
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(r, "check_central", return_value=[]):
+            d = os.path.join(tmp, "repo", "io", "github", "ltsboot", "x", "a", "1.0")
+            os.makedirs(d)
+            for name in ("a-1.0.pom", "a-1.0.jar"):
+                path = os.path.join(d, name)
+                with open(path, "wb") as fh:
+                    fh.write(b"content " + name.encode())
+                r.write_checksums(path)
+            out = os.path.join(tmp, "b.zip")
+            r.bundle(argparse.Namespace(repo_dir=os.path.join(tmp, "repo"), out=out, allow_unsigned=True,
+                                        all_checksums=False))
+            names = zipfile.ZipFile(out).namelist()
+            self.assertEqual(6, len(names))
+            self.assertFalse([n for n in names if n.endswith((".sha256", ".sha512"))])
+            r.bundle(argparse.Namespace(repo_dir=os.path.join(tmp, "repo"), out=out, allow_unsigned=True,
+                                        all_checksums=True))
+            self.assertEqual(10, len(zipfile.ZipFile(out).namelist()))
+
 if __name__ == "__main__":
     unittest.main()
