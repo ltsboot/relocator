@@ -519,7 +519,13 @@ def deploy(args):
 
 def fetch(args):
     base = args.repo.rstrip("/")
-    for gav in args.gav:
+    gavs = list(args.gav)
+    if args.gav_file:
+        with open(args.gav_file, encoding="utf-8") as fh:
+            gavs += [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
+    if not gavs:
+        raise SystemExit("fetch: pass --gav or --gav-file")
+    for gav in gavs:
         g, a, v = gav.split(":")
         d = "%s/%s/%s" % (g.replace(".", "/"), a, v)
         for suffix, required in ((".pom", True), (".jar", False), ("-sources.jar", False)):
@@ -581,7 +587,8 @@ def main(argv=None):
     d.set_defaults(fn=deploy)
     f = sub.add_parser("fetch")
     f.add_argument("--repo", default="https://repo.maven.apache.org/maven2")
-    f.add_argument("--gav", action="append", required=True, metavar="G:A:V")
+    f.add_argument("--gav", action="append", default=[], metavar="G:A:V")
+    f.add_argument("--gav-file", help="file with one G:A:V per line (# comments allowed), e.g. releases/2.7.18.1.txt")
     f.add_argument("--dest", required=True)
     f.set_defaults(fn=fetch)
     args = p.parse_args(argv)
