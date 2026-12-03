@@ -25,7 +25,9 @@ LTS_DEPLOY_USER=... LTS_DEPLOY_PASSWORD=... ./relocator.sh --network net deploy 
 
 * `relocate`: walks a Maven repository layout (any `groupId` listed in `mapping.json`), rewrites every POM
   (`<parent>`, `<dependency>`, `<dependencyManagement>`, `<exclusion>`, plugins, the project itself) and Gradle `.module`
-  files, preserves POM formatting and comments, copies jars/sources/javadoc **byte-for-byte**, drops stale
+  files, preserves POM formatting and comments, copies jars/sources/javadoc **byte-for-byte** (except jars containing
+  `META-INF/maven/plugin.xml` or mapped `META-INF/maven/<g>/<a>/pom.{properties,xml}`, where only those Maven descriptors
+  are rewritten and every other entry stays byte-identical), drops stale
   `.asc`/checksums, regenerates `.md5/.sha1/.sha256/.sha512` and optionally writes `.asc` signatures.
   Properties (`${project.version}`) are left alone; third-party coordinates are never touched.
 * `relocate --reverse [--version-map 5.3.39=5.3.39.1]`: the inverse (original groupIds -> public groupIds, version

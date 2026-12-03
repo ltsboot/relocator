@@ -13,7 +13,9 @@ Sub-commands:
 
 `relocate` forward (default): io.github.ltsboot.* -> org.springframework.*, version unchanged (X.Y.Z.N).
 `relocate --reverse`: original groupIds -> public groupIds (test helper; use --version-map OLD=NEW).
-Jars and every non-POM payload are copied byte-for-byte. Python 3 standard library only (plus the `gpg` binary for signing).
+Jars without Maven descriptors (META-INF/maven/plugin.xml or mapped pom.properties/pom.xml) and all non-POM payloads
+are copied byte-for-byte. When a jar contains those descriptors, only them are rewritten and every other entry stays
+byte-identical. Python 3 standard library only (plus the `gpg` binary for signing).
 """
 import argparse
 import base64
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 
 CHECKSUMS = (("md5", ".md5"), ("sha1", ".sha1"), ("sha256", ".sha256"), ("sha512", ".sha512"))
 SKIP_SUFFIXES = (".md5", ".sha1", ".sha256", ".sha512", ".asc", ".lastUpdated", ".repositories")
@@ -137,6 +140,208 @@ def rewrite_pom(text, map_gav):
     return text
 
 
+# ---------------------------------------------------------------- Jar Maven descriptor rewriting
+
+_PROP_LINE = re.compile(r"^([ \t]*)(groupId|artifactId|version)([ \t]*[=:][ \t]*)(.*?)([ \t]*\r?\n?)$")
+_MAVEN_POM_ENTRY = re.compile(r"^META-INF/maven/([^/]+)/([^/]+)/(pom\.properties|pom\.xml)$")
+
+
+def rewrite_plugin_xml(text, map_gav, old_ver=None):
+    """Rewrite a Maven plugin descriptor (META-INF/maven/plugin.xml) text-preservingly:
+    top-level <groupId> (and <version> if it equals old_ver, or when old_ver is None) plus
+    <dependencies>/<dependency> entries matching mapped groups; everything else stays byte-identical."""
+    doc = _parse(text)
+    plugin = next((c for c in doc.children if c.name == "plugin"), None)
+    if plugin is None:
+        raise ValueError("no <plugin> element")
+    edits = []
+
+    def val(n):
+        return text[n.open_end:n.close_start].strip() if n is not None else None
+
+    def rewrite_node(node, check_old_ver=False):
+        g, a, v = _child(node, "groupId"), _child(node, "artifactId"), _child(node, "version")
+        group, art, ver = val(g), val(a), val(v)
+        if group and art and "${" not in group and "${" not in art:
+            ver_plain = ver if (ver and "${" not in ver) else None
+            ver_arg = ver_plain if (not check_old_ver or old_ver is None or ver_plain == old_ver) else None
+            res = map_gav(group, art, ver_arg)
+            if res:
+                ng, nv = res
+                if g is not None and ng != group:
+                    edits.append((g.open_end, g.close_start, ng))
+                if v is not None and ver_arg and nv and nv != ver_arg:
+                    edits.append((v.open_end, v.close_start, nv))
+
+    rewrite_node(plugin, check_old_ver=True)
+    deps = next((c for c in plugin.children if c.name == "dependencies"), None)
+    if deps is not None:
+        for dep in deps.children:
+            if dep.name == "dependency":
+                rewrite_node(dep, check_old_ver=False)
+
+    for s, e, new in sorted(edits, reverse=True):
+        text = text[:s] + new + text[e:]
+    return text
+
+
+def rewrite_pom_properties(text, map_gav, path_group=None, path_art=None, old_ver=None):
+    """Rewrite groupId (and version if mapped) in META-INF/maven/<g>/<a>/pom.properties.
+    Returns (new_text, new_group)."""
+    lines = text.splitlines(True)
+    vals = {}
+    for line in lines:
+        m = _PROP_LINE.match(line)
+        if m:
+            vals[m.group(2)] = m.group(4)
+    g = vals.get("groupId") or path_group
+    a = vals.get("artifactId") or path_art
+    v = vals.get("version")
+    if not g or not a:
+        return text, path_group
+    v_arg = v if (old_ver is None or v == old_ver) else None
+    res = map_gav(g, a, v_arg)
+    if not res:
+        return text, path_group
+    ng, nv = res
+    out = []
+    for line in lines:
+        m = _PROP_LINE.match(line)
+        if m:
+            key = m.group(2)
+            if key == "groupId" and ng != m.group(4):
+                line = m.group(1) + key + m.group(3) + ng + m.group(5)
+            elif key == "version" and nv and (old_ver is None or m.group(4) == old_ver) and nv != m.group(4):
+                line = m.group(1) + key + m.group(3) + nv + m.group(5)
+        out.append(line)
+    return "".join(out), ng
+
+
+def _pom_root_version(text):
+    doc = _parse(text)
+    project = next((c for c in doc.children if c.name == "project"), None)
+    if project is None:
+        return None
+    val = lambda n: text[n.open_end:n.close_start].strip() if n is not None else None
+    parent_node = next((c for c in project.children if c.name == "parent"), None)
+    parent_ver = val(_child(parent_node, "version")) if parent_node is not None else None
+    root_ver = val(_child(project, "version")) or parent_ver
+    return root_ver if (root_ver and "${" not in root_ver) else None
+
+
+def _clone_zipinfo(zi, new_name, keep_extra=True):
+    dt = zi.date_time if zi.date_time >= (1980, 1, 1, 0, 0, 0) else (1980, 1, 1, 0, 0, 0)
+    nzi = zipfile.ZipInfo(new_name, date_time=dt)
+    nzi.compress_type = zi.compress_type
+    nzi.comment = zi.comment
+    nzi.create_system = zi.create_system
+    nzi.internal_attr = zi.internal_attr
+    nzi.external_attr = zi.external_attr
+    if keep_extra:
+        nzi.extra = zi.extra
+    return nzi
+
+
+def rewrite_jar(src_path, dst_path, map_gav, old_ver=None):
+    """Copy a jar to dst_path, rewriting META-INF/maven/plugin.xml and mapped
+    META-INF/maven/<g>/<a>/pom.{properties,xml} entries if present. Returns True when rewritten;
+    otherwise copies src_path byte-for-byte and returns False."""
+    if not zipfile.is_zipfile(src_path):
+        shutil.copyfile(src_path, dst_path)
+        return False
+    try:
+        zin = zipfile.ZipFile(src_path, "r")
+    except zipfile.BadZipFile:
+        shutil.copyfile(src_path, dst_path)
+        return False
+    with zin:
+        infos = zin.infolist()
+        candidates = [zi.filename for zi in infos
+                      if zi.filename == "META-INF/maven/plugin.xml" or _MAVEN_POM_ENTRY.match(zi.filename)]
+        if not candidates:
+            shutil.copyfile(src_path, dst_path)
+            return False
+
+        prop_versions = {}
+        for name in candidates:
+            m = _MAVEN_POM_ENTRY.match(name)
+            if m and m.group(3) == "pom.properties":
+                for line in zin.read(name).decode("utf-8").splitlines():
+                    pm = _PROP_LINE.match(line)
+                    if pm and pm.group(2) == "version":
+                        prop_versions[(m.group(1), m.group(2))] = pm.group(4)
+
+        rewritten = {}
+        for name in candidates:
+            raw = zin.read(name)
+            text = raw.decode("utf-8")
+            if name == "META-INF/maven/plugin.xml":
+                new_text = rewrite_plugin_xml(text, map_gav, old_ver=old_ver)
+                new_bytes = new_text.encode("utf-8")
+                if new_bytes != raw:
+                    rewritten[name] = (name, new_bytes)
+            else:
+                m = _MAVEN_POM_ENTRY.match(name)
+                pg, pa, leaf = m.group(1), m.group(2), m.group(3)
+                if leaf == "pom.properties":
+                    new_text, ng = rewrite_pom_properties(text, map_gav, pg, pa, old_ver=old_ver)
+                    new_name = "META-INF/maven/%s/%s/pom.properties" % (ng, pa)
+                    new_bytes = new_text.encode("utf-8")
+                    if new_name != name or new_bytes != raw:
+                        rewritten[name] = (new_name, new_bytes)
+                else:
+                    new_text = rewrite_pom(text, map_gav)
+                    rv = _pom_root_version(text) or prop_versions.get((pg, pa))
+                    rv_arg = rv if (old_ver is None or rv == old_ver) else None
+                    res = map_gav(pg, pa, rv_arg)
+                    ng = res[0] if res else pg
+                    new_name = "META-INF/maven/%s/%s/pom.xml" % (ng, pa)
+                    new_bytes = new_text.encode("utf-8")
+                    if new_name != name or new_bytes != raw:
+                        rewritten[name] = (new_name, new_bytes)
+
+        if not rewritten:
+            shutil.copyfile(src_path, dst_path)
+            return False
+
+        final_files = set()
+        moved_dirs = {}
+        for zi in infos:
+            if zi.filename.endswith("/"):
+                continue
+            new_name = rewritten[zi.filename][0] if zi.filename in rewritten else zi.filename
+            final_files.add(new_name)
+            if zi.filename in rewritten and new_name != zi.filename:
+                om = _MAVEN_POM_ENTRY.match(zi.filename)
+                nm = _MAVEN_POM_ENTRY.match(new_name)
+                if om and nm:
+                    moved_dirs["META-INF/maven/%s/" % om.group(1)] = "META-INF/maven/%s/" % nm.group(1)
+                    moved_dirs["META-INF/maven/%s/%s/" % (om.group(1), om.group(2))] = (
+                        "META-INF/maven/%s/%s/" % (nm.group(1), nm.group(2)))
+
+        written = set()
+        with zipfile.ZipFile(dst_path, "w") as zout:
+            for zi in infos:
+                name = zi.filename
+                if name in moved_dirs:
+                    new_dir = moved_dirs[name]
+                    if any(f.startswith(name) for f in final_files) and name not in written:
+                        zout.writestr(_clone_zipinfo(zi, name, keep_extra=True), b"")
+                        written.add(name)
+                    if new_dir not in written:
+                        zout.writestr(_clone_zipinfo(zi, new_dir, keep_extra=False), b"")
+                        written.add(new_dir)
+                elif name in rewritten:
+                    new_name, data = rewritten[name]
+                    zout.writestr(_clone_zipinfo(zi, new_name, keep_extra=False), data)
+                    written.add(new_name)
+                else:
+                    if name not in written:
+                        zout.writestr(_clone_zipinfo(zi, name, keep_extra=True), zin.read(name))
+                        written.add(name)
+    return True
+
+
 # ---------------------------------------------------------------- POM project metadata (Maven Central)
 
 METADATA_ELEMENTS = ("name", "description", "url", "organization", "licenses", "developers", "scm", "issueManagement")
@@ -197,7 +402,7 @@ def apply_metadata(text, meta, artifact, group_id=None, version=None):
 
 # ---------------------------------------------------------------- Gradle module metadata
 
-def rewrite_module(text, map_gav):
+def rewrite_module(text, map_gav, out_dir=None, ver_rename=None):
     d = json.loads(text)
 
     def fix(obj, gk="group", mk="module", vk="version", plain_version=True):
@@ -229,6 +434,26 @@ def rewrite_module(text, map_gav):
                     for k in ("requires", "prefers", "strictly"):
                         if ver.get(k) == req:
                             ver[k] = res[1]
+        for fobj in var.get("files", []):
+            fname = fobj.get("name")
+            if not fname:
+                continue
+            if ver_rename is not None:
+                art, old_v, new_v = ver_rename
+                if new_v != old_v and fname.startswith("%s-%s" % (art, old_v)):
+                    new_fname = "%s-%s%s" % (art, new_v, fname[len(art) + 1 + len(old_v):])
+                    if fobj.get("url") == fname:
+                        fobj["url"] = new_fname
+                    fobj["name"] = fname = new_fname
+            if out_dir is not None:
+                fpath = os.path.join(out_dir, fname)
+                if os.path.isfile(fpath):
+                    with open(fpath, "rb") as fh:
+                        data = fh.read()
+                    fobj["size"] = len(data)
+                    for algo, _ext in CHECKSUMS:
+                        if algo in fobj:
+                            fobj[algo] = hashlib.new(algo, data).hexdigest()
     return json.dumps(d, indent=2) + "\n"
 
 
@@ -307,7 +532,8 @@ def relocate(args):
         with open(args.pom_metadata, encoding="utf-8") as fh:
             pom_meta = json.load(fh)
     count = 0
-    for group, art, ver, fname, path in items:
+    # Process .module files after payloads so embedded jar sizes/checksums reflect any rewritten jar descriptors.
+    for group, art, ver, fname, path in sorted(items, key=lambda it: it[3].endswith(".module")):
         nver = version_map.get(ver, ver)
         nname = fname
         if nver != ver and fname.startswith("%s-%s" % (art, ver)):
@@ -327,11 +553,13 @@ def relocate(args):
                 fh.write(new)
         elif fname.endswith(".module"):
             with open(path, encoding="utf-8") as fh:
-                new = rewrite_module(fh.read(), map_gav)
+                new = rewrite_module(fh.read(), map_gav, out_dir=out_dir, ver_rename=(art, ver, nver))
             with open(out, "w", encoding="utf-8", newline="") as fh:
                 fh.write(new)
+        elif fname.endswith(".jar"):
+            rewrite_jar(path, out, map_gav, old_ver=ver)
         else:
-            shutil.copyfile(path, out)  # byte-identical payload (jars, sources, javadoc, ...)
+            shutil.copyfile(path, out)  # byte-identical payload
         write_checksums(out)
         if args.sign_key:
             gpg_sign(out, args.sign_key, args.gpg_home, args.gpg_passphrase_file)
@@ -398,6 +626,17 @@ def check_central(repo_dir, require_signatures=True):
             for cls in ("sources", "javadoc"):
                 if "%s-%s-%s.jar" % (art, ver, cls) not in fs:
                     problems.append("%s: missing -%s.jar" % (rel, cls))
+            jar_path = os.path.join(dirpath, "%s-%s.jar" % (art, ver))
+            if len(parts) >= 3 and zipfile.is_zipfile(jar_path):
+                group = ".".join(parts[:-2])
+                with zipfile.ZipFile(jar_path, "r") as z:
+                    if "META-INF/maven/plugin.xml" in z.namelist():
+                        ptxt = z.read("META-INF/maven/plugin.xml").decode("utf-8")
+                        pnode = next((c for c in _parse(ptxt).children if c.name == "plugin"), None)
+                        pg = _child(pnode, "groupId") if pnode is not None else None
+                        pg_val = ptxt[pg.open_end:pg.close_start].strip() if pg is not None else None
+                        if pg_val != group:
+                            problems.append("%s: plugin.xml <groupId> is %r, expected %r" % (rel, pg_val, group))
         for f in fs:
             if f in SKIP_NAMES or f.endswith(SKIP_SUFFIXES):
                 continue
@@ -410,7 +649,6 @@ def check_central(repo_dir, require_signatures=True):
 
 
 def bundle(args):
-    import zipfile
     problems = check_central(args.repo_dir, not args.allow_unsigned)
     for pr in problems:
         print("PROBLEM", pr)
